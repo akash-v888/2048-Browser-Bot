@@ -7,6 +7,7 @@ import time
 import traceback
 from collections import deque
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
@@ -46,15 +47,15 @@ RESET_ON_START = True
 HOLD_BROWSER_OPEN_AT_END = False
 
 # Faster browser pacing
-MOVE_DELAY = 0.03
-STATE_RETRY_SLEEP = 0.015
+MOVE_DELAY = 0.02
+STATE_RETRY_SLEEP = 0.010
 STATE_RETRIES = 4
-POLL_INTERVAL = 0.02
+POLL_INTERVAL = 0.015
 SEND_MOVE_TIMEOUT = 0.60
 
 # Bot
-BASE_MAX_DEPTH = 7
-BASE_TIME_LIMIT_PER_MOVE = 0.50
+BASE_MAX_DEPTH = 10
+BASE_TIME_LIMIT_PER_MOVE = 0.80
 PRINT_MOVE_SCORES = True
 PRINT_SEARCH_INFO = True
 
@@ -88,7 +89,7 @@ def clone_board(board: List[List[int]]) -> List[List[int]]:
     return [row[:] for row in board]
 
 
-def log2_or_zero(x: int) -> float:
+def log2_or_zero(x: float) -> float:
     return math.log2(x) if x > 0 else 0.0
 
 
@@ -111,6 +112,23 @@ def is_all_zero_board(board: List[List[int]]) -> bool:
 # Local 2048 simulator
 # =========================
 
+@lru_cache(maxsize=1 << 16)
+def _merge_row_left_cached(row: Tuple[int, ...]) -> Tuple[Tuple[int, ...], bool]:
+    compressed = [x for x in row if x != 0]
+    merged: List[int] = []
+    i = 0
+    while i < len(compressed):
+        if i + 1 < len(compressed) and compressed[i] == compressed[i + 1]:
+            merged.append(compressed[i] * 2)
+            i += 2
+        else:
+            merged.append(compressed[i])
+            i += 1
+    merged.extend([0] * (BOARD_SIZE - len(merged)))
+    result = tuple(merged)
+    return result, result != row
+
+
 class BoardSimulator:
     @staticmethod
     def transpose(board: List[List[int]]) -> List[List[int]]:
@@ -122,21 +140,8 @@ class BoardSimulator:
 
     @staticmethod
     def merge_row_left(row: List[int]) -> Tuple[List[int], bool]:
-        compressed = [x for x in row if x != 0]
-        merged: List[int] = []
-        i = 0
-
-        while i < len(compressed):
-            if i + 1 < len(compressed) and compressed[i] == compressed[i + 1]:
-                merged.append(compressed[i] * 2)
-                i += 2
-            else:
-                merged.append(compressed[i])
-                i += 1
-
-        merged.extend([0] * (BOARD_SIZE - len(merged)))
-        changed = merged != row
-        return merged, changed
+        result, changed = _merge_row_left_cached(tuple(row))
+        return list(result), changed
 
     @classmethod
     def move_left(cls, board: List[List[int]]) -> Tuple[List[List[int]], bool]:
@@ -247,6 +252,7 @@ class DangerAwareCornerBot:
 
         self.recent_boards: Deque[Tuple[Tuple[int, ...], ...]] = deque(maxlen=16)
         self.recent_moves: Deque[str] = deque(maxlen=16)
+        self.current_max_tile: int = 0  # updated before each search for stage-aware logic
 
     def time_exceeded(self) -> bool:
         return (time.time() - self.start_time) >= self.current_time_limit
@@ -282,12 +288,17 @@ class DangerAwareCornerBot:
             depth = max(4, self.base_max_depth - 1)
             time_limit = max(0.12, self.base_time_limit - 0.05)
 
-        # Tight boards get extra search.
-        if empties <= 4:
+        # Tight boards get extra search — start boosting earlier (≤5) so the
+        # bot looks ahead before the board becomes critical, not only after.
+        if empties <= 5:
+            depth += 1
+            time_limit += 0.04
+
+        if empties <= 3:
             depth += 1
             time_limit += 0.05
 
-        if empties <= 2:
+        if empties <= 1:
             depth += 1
             time_limit += 0.08
 
@@ -299,8 +310,16 @@ class DangerAwareCornerBot:
             depth += 1
             time_limit += 0.05
 
-        depth = min(depth, self.base_max_depth + 3)
-        time_limit = min(time_limit, self.base_time_limit + 0.28)
+        # Late game: larger tiles mean every structural error is harder to undo.
+        if self.current_max_tile >= 2048:
+            depth += 2
+            time_limit += 0.16
+        elif self.current_max_tile >= 1024:
+            depth += 1
+            time_limit += 0.08
+
+        depth = min(depth, self.base_max_depth + 5)
+        time_limit = min(time_limit, self.base_time_limit + 0.48)
 
         return depth, time_limit
 
@@ -309,6 +328,7 @@ class DangerAwareCornerBot:
         board: List[List[int]],
     ) -> Tuple[List[Tuple[str, float]], Dict[str, float]]:
         self.start_time = time.time()
+        self.current_max_tile = max_tile(board)
         self.current_max_depth, self.current_time_limit = self.compute_search_budget(board)
 
         valid_moves = BoardSimulator.valid_moves(board)
@@ -357,8 +377,8 @@ class DangerAwareCornerBot:
             reranked = []
 
             for move, base_score in top_candidates:
-                rollout = self.rollout_score(board, move, trials=4, steps=8)
-                combined = base_score * 0.72 + rollout * 0.28
+                rollout = self.rollout_score(board, move, trials=8, steps=14)
+                combined = base_score * 0.70 + rollout * 0.30
                 reranked.append((move, combined))
 
             reranked.sort(key=lambda x: x[1], reverse=True)
@@ -395,14 +415,13 @@ class DangerAwareCornerBot:
 
             cells_to_consider = empties
 
-            # More aggressive pruning when the board is open.
+            # Random sampling on open boards. Random gives an unbiased estimate
+            # of the expectation over all empty cells; sorting by snake_weight
+            # would over-sample the bottom-left corner, making the search
+            # artificially pessimistic about tile spawn positions.
             if len(empties) > 6 and not self.is_danger_state(board):
                 limit = 4 if len(empties) >= 8 else 5
-                cells_to_consider = sorted(
-                    empties,
-                    key=lambda rc: self.snake_weights[rc[0]][rc[1]],
-                    reverse=True,
-                )[:limit]
+                cells_to_consider = random.sample(empties, limit)
 
             total = 0.0
             weight_sum = 0.0
@@ -437,19 +456,24 @@ class DangerAwareCornerBot:
             next_board, changed = BoardSimulator.apply_move(board, move)
             if not changed:
                 continue
-            score = self.quick_move_score(next_board, move)
+            # Use evaluate + direction_bias only — no history-dependent penalties.
+            # repetition/cycle penalties reference self.recent_boards which is the
+            # bot's actual game history and has no meaning inside the search tree.
+            score = self.evaluate(next_board) + self.direction_bias(move)
             scored.append((move, score))
 
         scored.sort(key=lambda x: x[1], reverse=True)
         return [move for move, _ in scored]
 
     def direction_bias(self, move: str) -> float:
-        biases = {
-            "left": 90.0,
-            "down": 70.0,
-            "up": -25.0,
-            "right": -120.0,
-        }
+        if self.current_max_tile >= 2048:
+            biases = {"left": 120.0, "down": 105.0, "up": -180.0, "right": -280.0}
+        elif self.current_max_tile >= 1024:
+            biases = {"left": 110.0, "down": 95.0, "up": -120.0, "right": -200.0}
+        elif self.current_max_tile >= 512:
+            biases = {"left": 100.0, "down": 85.0, "up": -65.0, "right": -155.0}
+        else:
+            biases = {"left": 90.0, "down": 70.0, "up": -25.0, "right": -120.0}
         return biases.get(move, 0.0)
 
     def repetition_penalty(self, board: List[List[int]]) -> float:
@@ -641,11 +665,71 @@ class DangerAwareCornerBot:
 
         return penalty
 
+    def sealed_rows_bonus(self, board: List[List[int]]) -> float:
+        """Reward rows 3 and 2 being filled in correct snake order.
+
+        Only activates when the anchor tile is >= 256 — sealing a row
+        with tiny tiles is not meaningful and caused the bot to ignore
+        tile-building in favour of preserving a worthless arrangement.
+        """
+        anchor = board[3][0]
+        if anchor < 256:
+            return 0.0
+
+        bonus = 0.0
+        r3 = [board[3][c] for c in range(BOARD_SIZE)]
+        if all(v > 0 for v in r3) and all(r3[c] >= r3[c + 1] for c in range(BOARD_SIZE - 1)):
+            log_anchor = log2_or_zero(anchor)
+            bonus += log_anchor * 20.0
+            if all(r3[c] == r3[c + 1] * 2 for c in range(BOARD_SIZE - 1)):
+                bonus += log_anchor * 12.0
+
+        r2_rtl = [board[2][c] for c in range(BOARD_SIZE - 1, -1, -1)]
+        if all(v > 0 for v in r2_rtl) and all(r2_rtl[c] >= r2_rtl[c + 1] for c in range(BOARD_SIZE - 1)):
+            bonus += log2_or_zero(r2_rtl[0]) * 10.0
+            if all(r2_rtl[c] == r2_rtl[c + 1] * 2 for c in range(BOARD_SIZE - 1)):
+                bonus += log2_or_zero(r2_rtl[0]) * 8.0
+
+        return bonus
+
+    def merge_chain_readiness(self, board: List[List[int]]) -> float:
+        """Reward adjacent equal tiles along the snake path.
+
+        These pairs can cascade into large values with one well-timed
+        move and are the direct precursor to every major tile doubling.
+        """
+        bonus = 0.0
+        path_vals = [board[r][c] for r, c in self.path]
+        for i in range(len(path_vals) - 1):
+            v = path_vals[i]
+            if v > 0 and v == path_vals[i + 1]:
+                bonus += log2_or_zero(v) * 2.0
+        return bonus
+
+    def upper_empty_bonus(self, board: List[List[int]]) -> float:
+        """Reward empty cells being concentrated in the upper rows.
+
+        In the mid/late game rows 2-3 should be filling with the snake
+        chain. Empty cells there signal disruption; empty cells in rows
+        0-1 are working space the bot can maneuver in.
+        """
+        upper = sum(1 for r in range(2) for c in range(BOARD_SIZE) if board[r][c] == 0)
+        lower = sum(1 for r in range(2, BOARD_SIZE) for c in range(BOARD_SIZE) if board[r][c] == 0)
+        return float(upper - lower)
+
     def _compute_features(self, board: List[List[int]]) -> Dict[str, float]:
         empties = len(BoardSimulator.empty_cells(board))
         merges = BoardSimulator.merge_potential(board)
         largest = max_tile(board)
         valid_count = len(BoardSimulator.valid_moves(board))
+
+        # Inline crowding_penalty to avoid recomputing empties/valid_moves.
+        crowd_penalty = 0.0
+        if empties <= 3:
+            crowd_penalty += (4 - empties) * 1.5
+        if valid_count <= 2:
+            crowd_penalty += (3 - valid_count) * 2.0
+
         return {
             "empties": float(empties),
             "merges": float(merges),
@@ -658,24 +742,58 @@ class DangerAwareCornerBot:
             "corner_penalty": self.corner_penalty(board, largest),
             "edge_bonus": self.edge_chain_bonus(board),
             "dead_end_penalty": float(max(0, 3 - valid_count)),
-            "crowd_penalty": self.crowding_penalty(board),
+            "crowd_penalty": crowd_penalty,
             "top_structure_penalty": self.top_tile_structure_penalty(board),
+            "sealed_rows": self.sealed_rows_bonus(board),
+            "merge_chain": self.merge_chain_readiness(board),
+            "upper_empty": self.upper_empty_bonus(board),
         }
 
     def _eval_features(self, f: Dict[str, float]) -> float:
+        empties = int(f["empties"])
+        max_t = f["max_tile"]
+
+        # Non-linear empty cell score: steeper cliff below 5 so the bot
+        # avoids tight boards well before the position becomes critical.
+        empty_score = (
+            empties * 300.0
+            + max(0, empties - 5) * 95.0
+            - max(0, 5 - empties) ** 2 * 68.0
+        )
+
+        # Stage-aware multipliers. Structural errors compound: a misplaced
+        # tile at 1024+ is far harder to recover from than at 256.
+        if max_t >= 2048:
+            corner_mult, structure_mult, mono_mult, edge_mult = 3.8, 2.8, 2.2, 2.0
+        elif max_t >= 1024:
+            corner_mult, structure_mult, mono_mult, edge_mult = 3.0, 2.2, 1.8, 1.6
+        elif max_t >= 512:
+            corner_mult, structure_mult, mono_mult, edge_mult = 1.8, 1.3, 1.2, 1.2
+        else:
+            corner_mult, structure_mult, mono_mult, edge_mult = 1.0, 1.0, 1.0, 1.0
+
+        upper_empty_weight = 45.0 if max_t >= 512 else 0.0
+
+        # merge_chain scales with stage: setting up a 2048 merge is far more
+        # valuable than setting up a 128 merge, so weight by log2(max_t).
+        merge_chain_mult = max(1.0, log2_or_zero(max_t) / 8.0)
+
         return (
-            f["empties"] * 330.0
-            + f["merges"] * 100.0
-            + log2_or_zero(f["max_tile"]) * 180.0
-            + f["snake"] * 0.0035
-            + f["monotonicity"] * 35.0
-            + f["edge_bonus"] * 150.0
-            - f["smoothness"] * 10.0
-            - f["path_penalty"] * 75.0
-            - f["corner_penalty"] * 1500.0
-            - f["dead_end_penalty"] * 420.0
-            - f["crowd_penalty"] * 120.0
-            - f["top_structure_penalty"] * 260.0
+            empty_score
+            + f["merges"] * 115.0
+            + log2_or_zero(max_t) * 190.0
+            + f["snake"] * 0.004
+            + f["monotonicity"] * 48.0 * mono_mult
+            + f["edge_bonus"] * 160.0 * edge_mult
+            + f["sealed_rows"] * 7.0 * structure_mult
+            + f["merge_chain"] * 60.0 * merge_chain_mult
+            + f["upper_empty"] * upper_empty_weight
+            - f["smoothness"] * 15.0
+            - f["path_penalty"] * 110.0
+            - f["corner_penalty"] * 1600.0 * corner_mult
+            - f["dead_end_penalty"] * 500.0
+            - f["crowd_penalty"] * 140.0
+            - f["top_structure_penalty"] * 280.0 * structure_mult
         )
 
     def evaluate(self, board: List[List[int]]) -> float:
@@ -1167,48 +1285,51 @@ def play_one_game(
     return {"max_tile": current_max, "moves": move_count}
 
 
-def autoplay() -> None:
-    browser = Cupcake2048Browser(browser=BROWSER, headless=HEADLESS)
+def autoplay(num_games: int, headless: bool, hold_open: bool, fast: bool = False) -> None:
+    browser = Cupcake2048Browser(browser=BROWSER, headless=headless)
     all_results: List[Dict] = []
+
+    depth = 5 if fast else BASE_MAX_DEPTH
+    time_limit = 0.25 if fast else BASE_TIME_LIMIT_PER_MOVE
 
     try:
         browser.open()
 
-        for game_num in range(NUM_GAMES):
+        for game_num in range(num_games):
             if game_num == 0 and RESET_ON_START:
                 browser.reset_game()
             elif game_num > 0:
                 browser.reset_game()
 
             bot = DangerAwareCornerBot(
-                max_depth=BASE_MAX_DEPTH,
-                time_limit=BASE_TIME_LIMIT_PER_MOVE,
+                max_depth=depth,
+                time_limit=time_limit,
             )
             logger = RunLogger(enabled=SAVE_RUN_LOGS, base_dir=LOG_DIR)
 
-            if NUM_GAMES > 1:
+            if num_games > 1:
                 print(f"\n{'='*40}")
-                print(f"Game {game_num + 1} of {NUM_GAMES}")
+                print(f"Game {game_num + 1} of {num_games}")
                 print(f"{'='*40}")
 
             result = play_one_game(browser, bot, logger)
             logger.save_summary()
             all_results.append(result)
 
-            if NUM_GAMES > 1:
+            if num_games > 1:
                 print(f"Game {game_num + 1} result: max tile {result['max_tile']}, moves {result['moves']}")
 
-        if NUM_GAMES > 1:
+        if num_games > 1:
             tiles = [r["max_tile"] for r in all_results]
             moves = [r["moves"] for r in all_results]
             print(f"\n{'='*40}")
-            print(f"Aggregate over {NUM_GAMES} games")
+            print(f"Aggregate over {num_games} games")
             print(f"  Max tile  — best: {max(tiles)}, worst: {min(tiles)}, mean: {sum(tiles)/len(tiles):.0f}")
             print(f"  Moves     — best: {max(moves)}, worst: {min(moves)}, mean: {sum(moves)/len(moves):.0f}")
             print(f"{'='*40}")
 
     finally:
-        if HOLD_BROWSER_OPEN_AT_END:
+        if hold_open:
             try:
                 input("Press Enter to close the browser...")
             except EOFError:
@@ -1217,7 +1338,53 @@ def autoplay() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="2048 Cupcakes bot")
+    parser.add_argument(
+        "-n", "--games",
+        type=int,
+        default=NUM_GAMES,
+        help=f"number of games to play (default: {NUM_GAMES})",
+    )
+    parser.add_argument(
+        "--visible",
+        action="store_true",
+        default=not HEADLESS,
+        help="show the browser window (disables headless mode)",
+    )
+    parser.add_argument(
+        "--hold",
+        action="store_true",
+        default=HOLD_BROWSER_OPEN_AT_END,
+        help="keep the browser open after the last game finishes",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        default=False,
+        help="reduce search depth (5) and time limit (0.25s) for much faster games",
+    )
+    args = parser.parse_args()
+
     try:
-        autoplay()
+        autoplay(
+            num_games=args.games,
+            headless=not args.visible,
+            hold_open=args.hold,
+            fast=args.fast,
+        )
     except Exception:
         traceback.print_exc()
+
+'''
+Run examples:
+  # silent background run, 20 games, no      
+  window                                     
+  python cupcake_2048.py -n 20
+                                             
+  # demo: one game, browser visible, stays   
+  open at the end
+  python cupcake_2048.py -n 1 --visible      
+  --hold   
+'''

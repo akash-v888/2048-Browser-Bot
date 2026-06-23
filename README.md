@@ -1,3 +1,11 @@
+<!--
+portfolio-project
+title: 2048 Cupcakes Bot
+description: An automated bot that plays the 2048-Cupcakes browser game using iterative-deepening expectimax search with a multi-component heuristic evaluation function.
+tech: Python, Selenium, Chrome WebDriver
+image: https://raw.githubusercontent.com/akash-v888/2048-Browser-Bot/main/screenshots/milestone_1024.png
+-->
+
 2048 Cupcakes Bot
 =================
 

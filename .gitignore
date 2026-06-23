@@ -1,4 +1,5 @@
 __pycache__/
 .claude/
 cupcake_runs/
+screenshots/
 stats.py
